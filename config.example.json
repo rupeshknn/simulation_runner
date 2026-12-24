@@ -1,0 +1,19 @@
+{
+  "share": "\\\\fileserver.example.edu\\share",
+  "share_aliases": [
+    "\\\\fileserver2.example.edu\\share"
+  ],
+  "drive": "Z:",
+  "queue": "group\\me\\sim_queue",
+  "hosts": [
+    "sim1",
+    "sim2",
+    "sim3"
+  ],
+  "device_defaults": {
+    "code": "group\\me\\code",
+    "extras_code": "group\\me\\code",
+    "extras_out": "group\\me\\extras",
+    "name_prefix": ""
+  }
+}

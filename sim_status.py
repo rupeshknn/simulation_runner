@@ -1,6 +1,7 @@
 r"""
 Status tables of the simulations on the sim PCs: one table per PC, one row per device (or per job without a device
-list). Reads only the queue and device folders on the share: no SSH, nothing is written.
+list), read from the queue and device folders on the share. Above them, in red, any program the runner did not start
+that uses more than 15 GB of RAM on a sim PC (asked over SSH). Nothing is written.
 
     python sim_status.py               print the tables once
     python sim_status.py --watch [M]   keep them on screen, updated every M minutes (default 10), until Ctrl+C
@@ -19,9 +20,11 @@ Devices come from the scheduler's device lists: sim_queue\devices (first PC in c
 entries that a job is given as its argument (that job's PC). Needs rich.
 """
 import argparse
+import base64
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +44,34 @@ from rich.text import Text
 from sim_queue import DEV, DRIVE, HOSTS, QUEUE, SERVERS, read_log
 
 RECENT = timedelta(days=3)
+FOREIGN_GB = 15  # a program not started by the runner gets a warning above this (its processes together)
+PROGRAMS = {"hf3d": "hfss", "hfsscomengine": "hfss"}
+# every process not started by the runner, by program: a process is the runner's if the runner is among its ancestors
+# (a parent younger than its child is a reused process id, not the parent); cpu over 2 s, in % of the whole PC
+FOREIGN = r"""
+$a = @(Get-CimInstance Win32_Process); $t = Get-Date
+Start-Sleep 2
+$b = @(Get-CimInstance Win32_Process); $dt = ((Get-Date) - $t).TotalSeconds
+$old = @{}; foreach ($p in $a) { $old[$p.ProcessId] = $p }
+$now = @{}; foreach ($p in $b) { $now[$p.ProcessId] = $p }
+$n = [Environment]::ProcessorCount
+$out = foreach ($p in $b) {
+    $q = $p; $ours = $false
+    for ($i = 0; $i -lt 40 -and $q; $i++) {
+        if ("$($q.CommandLine)" -like '*Run-Simulation.ps1*') { $ours = $true; break }
+        $up = $now[$q.ParentProcessId]
+        if ($up -and ($up.ProcessId -eq $q.ProcessId -or $up.CreationDate -gt $q.CreationDate)) { $up = $null }
+        $q = $up
+    }
+    $o = $old[$p.ProcessId]; $cpu = 0
+    if ($o -and $o.CreationDate -eq $p.CreationDate) {
+        $cpu = ($p.KernelModeTime + $p.UserModeTime - $o.KernelModeTime - $o.UserModeTime) / 1e5 / $dt / $n }
+    if ($p.ProcessId -gt 4) { [pscustomobject]@{ name = $p.Name -replace '\.exe$'; ours = $ours; gb = $p.WorkingSetSize / 1GB; cpu = $cpu } }
+}
+ConvertTo-Json -Compress @($out | Group-Object name, ours | ForEach-Object { [pscustomobject]@{
+    name = $_.Group[0].name; ours = $_.Group[0].ours; gb = ($_.Group | Measure-Object gb -Sum).Sum
+    cpu = ($_.Group | Measure-Object cpu -Sum).Sum } } | Where-Object { $_.gb -gt 0.2 })
+"""
 WORDS = {"solving": "cyan", "meshing": "cyan", "noise": "magenta", "waiting": "yellow", "ready": "yellow",
          "queued": "bright_black", "ladder": "blue", "extras": "blue", "finished": "green", "converged": "green",
          "FAILED": "bold red", "held": "red", "stopped": "red", "running": "cyan"}
@@ -310,11 +341,36 @@ def host_table(host, main_entries, everything, pool):
     return t if t.row_count else Group(title, Text("  nothing running or queued", style="dim"))
 
 
+def programs(host):
+    """[{name, ours, gb, cpu}] of the programs above 0.2 GB on a sim PC."""
+    cmd = "powershell -NoProfile -EncodedCommand " + base64.b64encode(FOREIGN.encode("utf-16-le")).decode()
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, cmd], capture_output=True,
+                       text=True, timeout=60, stdin=subprocess.DEVNULL)
+    return json.loads(r.stdout)
+
+
+def warnings(host):
+    """Red lines for the programs on a sim PC that use a lot of RAM and that the runner did not start."""
+    try:
+        total = {}
+        for p in programs(host):
+            if not p["ours"]:
+                name = PROGRAMS.get(p["name"].lower(), p["name"])
+                gb, cpu = total.get(name, (0, 0))
+                total[name] = gb + p["gb"], cpu + p["cpu"]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return [Text(f"{host.upper()}: could not check for foreign programs", style="yellow")]
+    return [Text(f"Warning: foreign {name} on {host.upper()} is using {gb:.0f} GB of RAM and {cpu:.0f}% CPU",
+                 style="bold red") for name, (gb, cpu) in sorted(total.items(), key=lambda x: -x[1][0]) if gb > FOREIGN_GB]
+
+
 def view(everything):
-    with ThreadPoolExecutor(16) as devices, ThreadPoolExecutor(len(HOSTS)) as pcs:
+    with ThreadPoolExecutor(16) as devices, ThreadPoolExecutor(2 * len(HOSTS)) as pcs:
+        foreign = pcs.map(warnings, sorted(HOSTS))
         mains = [x for x in devices.map(load, (QUEUE / "devices").glob("*.json")) if x and "sim" in x]
         tabs = list(pcs.map(lambda h: host_table(h, mains, everything, devices), sorted(HOSTS)))
-    out = [Text(f"Simulations at {datetime.now():%a %d %b %H:%M:%S}", style="bold")]
+        alerts = [w for ws in foreign for w in ws]
+    out = alerts + [Text(f"Simulations at {datetime.now():%a %d %b %H:%M:%S}", style="bold")]
     for t in tabs:
         out += [Text(""), t]
     return Group(*out)

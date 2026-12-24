@@ -12,7 +12,9 @@ Columns
     Pass         the pass being worked on; before a device starts, blank
     Type         start = pass 0 on the first mesh, grow = remesh that refines and coarsens, refine = refine only
                  (the check that a stable result holds)
-    Now, For     the current step and how long it has been in it; "checks left" = ladder and extras to do
+    Now, Since   the current step and how long ago it began; "checks left" = ladder and extras to do
+    Total        time the device's tasks have run so far (meshing, solves, noise, ladder, extras), without any waiting;
+                 blank for devices whose first solve was before the workers recorded this (RUNTIME.csv)
     Noise, Tets  latest computed noise (uPhi0/rtHz at 1 Hz), the pass it belongs to and that pass's mesh size
     d noise, d I  its change and that of the loop current from the pass before, in %; green when under the device's
                  convergence limit
@@ -98,9 +100,11 @@ def local(path):
 
 
 def ago(t):
-    if t is None:
-        return ""
-    m = max(0, int((datetime.now() - t).total_seconds() // 60))
+    return "" if t is None else span((datetime.now() - t).total_seconds() / 60)
+
+
+def span(minutes):
+    m = max(0, int(minutes))
     return f"{m} min" if m < 60 else f"{m // 60}h {m % 60:02d}" if m < 2880 else f"{m // 1440} days"
 
 
@@ -149,6 +153,15 @@ def noise_table(sim):
         if c[0].isdigit() and len(c) > 3:
             out[int(c[0])] = (float(c[3]), float(c[2]), int(c[1]))
     return out
+
+
+def runtime(sim):
+    """Minutes the device's ended tasks ran (RUNTIME.csv, written by the workers), None if not recorded from pass 0 on."""
+    try:
+        rows = [ln.split(",") for ln in (sim / "RUNTIME.csv").read_text().splitlines()[1:]]
+        return sum(float(c[5]) for c in rows) if any(c[:2] == ["solve", "0"] for c in rows) else None
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def change(tab, n):
@@ -229,9 +242,11 @@ def device(e, job):
             now = f"waiting: noise p{' p'.join(map(str, need))}"
         else:
             now = "ready for next pass"
-    k = max(tab, default=None)
+    k, total = max(tab, default=None), runtime(sim) if "RUNTIME.csv" in files else None
+    if total is not None and live and since and state in ("solving", "meshing", "noise", "ladder", "extras"):
+        total += (datetime.now() - since).total_seconds() / 60  # the task that is running now
     return dict(name=e["name"], n=n, type=pass_type(sim, n, tab, e) if n is not None and n >= 0 else "", now=now,
-                since=since, k=k, noise=tab[k][0] if tab else None, change=change(tab, k) if tab else None,
+                since=since, total=total, k=k, noise=tab[k][0] if tab else None, change=change(tab, k) if tab else None,
                 tets=tab[k][2] if tab else None, limit=limit, rank=e.get("rank", 0),
                 old=since is not None and datetime.now() - since > RECENT)
 
@@ -283,7 +298,7 @@ def host_table(host, main_entries, everything, pool):
     js = jobs(host)
     t = Table(box=box.ROUNDED, title_justify="left", caption_justify="left", header_style="bold", expand=False, padding=(0, 1))
     for name, kw in (("Device", dict(overflow="fold")), ("Pass", dict(justify="right", no_wrap=True, min_width=4)), ("Type", dict(no_wrap=True, min_width=6)),
-                     ("Now", dict(no_wrap=True)), ("For", dict(justify="right", no_wrap=True)),
+                     ("Now", dict(no_wrap=True)), ("Since", dict(justify="right", no_wrap=True)), ("Total", dict(justify="right", no_wrap=True)),
                      ("Noise", dict(justify="right", no_wrap=True)), ("Δ noise %", dict(justify="right", no_wrap=True)),
                      ("Δ I %", dict(justify="right", no_wrap=True)), ("Tets", dict(justify="right", no_wrap=True))):
         t.add_column(name, **kw)
@@ -307,7 +322,7 @@ def host_table(host, main_entries, everything, pool):
         if d is None:
             now, start = job_step(j)
             name = j.get("note") if j.get("args") and j.get("note") else local(j["workdir"]).name
-            t.add_row(Text(name if len(name) <= 44 else name[:43] + "…"), "", "", styled(now), ago(start))
+            t.add_row(Text(name if len(name) <= 44 else name[:43] + "…"), "", "", styled(now), ago(start), "")
             t.add_section()
             counts[now.split()[0]] = counts.get(now.split()[0], 0) + 1
             continue
@@ -324,7 +339,7 @@ def host_table(host, main_entries, everything, pool):
         for r, name in zip(rows, short):
             c = r["change"]
             t.add_row(Text(name), "" if r["n"] is None or r["n"] < 0 else str(r["n"]), r["type"], styled(r["now"]),
-                      ago(r["since"]), "" if r["k"] is None else f"{r['noise']:.4f} p{r['k']}",
+                      ago(r["since"]), "" if r["total"] is None else span(r["total"]), "" if r["k"] is None else f"{r['noise']:.4f} p{r['k']}",
                       *(["", ""] if c is None else [percent(v, r["limit"]) for v in c]),
                       f"{r['tets'] / 1000:.0f}k" if r["tets"] else "")
             w = r["now"].split()[0].strip(",:")

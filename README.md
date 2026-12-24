@@ -13,6 +13,7 @@ laptop ──ssh (key)──▶ sim PC(s)
 - `Run-Simulation.ps1` runs on each sim PC and works through that PC's queue.
 - `sim_queue.py` runs on the laptop: submit, start, status, wait, events.
 - `sim_track.py` is a live view of the running jobs and the PCs' load.
+- `sim_status.py` (`status.bat`) prints one table per PC with a row per device: pass, step, noise and its last change.
 
 A job is a `.bat` file in a folder on the share, or a TetraHenry input (`tth -i <input>`).
 

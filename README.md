@@ -14,6 +14,31 @@ laptop ──ssh (key)──▶ sim PC(s)
 - `sim_queue.py` runs on the laptop: submit, start, status, wait, events.
 - `sim_track.py` is a live view of the running jobs and the PCs' load.
 - `sim_status.py` (`status.bat`) prints one table per PC with a row per device: pass, step, noise and its last change.
+  Finished and failed jobs stay for 24 hours, or until they are launched again.
+- HFSS jobs have a separate table showing each design/stage, state, run time, adaptive pass, latest measured delta and full
+  AEDT project path. Eigenmode frequency changes are labelled `% (f)`; driven scattering changes are dimensionless `(S)`.
+  A dash means no measured delta is available, including queued or first-pass jobs; it is never filled with the target.
+
+### HFSS status discovery
+
+The status dashboard reads the runner job and adjacent `chain.json` / `job.json` manifests, including serial
+`stage_manifests` and `jobs[].manifest` references. It also recognizes an AEDT project passed directly to a batch file,
+quoted in that batch file, or the only AEDT project in the job folder if the batch file runs HFSS. It does not depend on
+folder names, design names or the HFSS solution type. Adaptive eigenmode and driven results are read from native convergence/profile
+metadata in `.aedtresults`; field vectors and the physical project are not opened. Readers are closed immediately.
+The newest result version/variation is selected without substituting an older variation's convergence. Sweeps can show
+the last adaptive delta when one exists; a discrete sweep itself need not have an adaptive convergence delta.
+
+For custom launchers that hide their project in arbitrary code or on a host-local disk, supply explicit metadata:
+
+```bash
+python sim_queue.py --host sim3 submit --kind bat --workdir "Z:/.../run" --bat run.bat --hfss-project "Z:/.../model.aedt" --hfss-design MyDesign --hfss-setup MySetup
+```
+
+`--hfss-results` optionally identifies a nonstandard native design-results directory. The equivalent manifest field is
+`"hfss": {"project_file": "...aedt", "design": "MyDesign", "setup": "MySetup"}`. This metadata is informational;
+it does not change the launch, solver, queue order, settings or physical model. Host-local results unavailable to the
+laptop show the path and an unknown delta. The dashboard never launches AEDT to obtain status.
 
 A job is a `.bat` file in a folder on the share, or a TetraHenry input (`tth -i <input>`).
 

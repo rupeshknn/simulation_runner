@@ -6,15 +6,20 @@ that uses more than 15 GB of RAM on a sim PC (asked over SSH). Nothing is writte
     python sim_status.py               print the tables once
     python sim_status.py --watch [M]   keep them on screen, updated every M minutes (default 10), until Ctrl+C
                                        (status.bat does this)
-    python sim_status.py --all         also devices that finished, failed or stopped more than 3 days ago
+    python sim_status.py --all         also what finished or failed more than a day ago
+
+Finished and failed ones stay in the tables for 24 hours, or until they are launched again. HFSS jobs have a table of
+their own, one row per design: pass and last change from HFSS's own result files (sim_hfss_status.py).
 
 Columns
     Pass         the pass being worked on; before a device starts, blank
     Type         start = pass 0 on the first mesh, grow = remesh that refines and coarsens, refine = refine only
                  (the check that a stable result holds)
-    Now, Since   the current step and how long ago it began; "checks left" = ladder and extras to do
+    Now, Since   the current step and how long ago it began (blank once finished); "checks left" = ladder and
+                 extras to do
     Total        time the device's tasks have run so far (meshing, solves, noise, ladder, extras), without any waiting;
-                 blank for devices whose first solve was before the workers recorded this (RUNTIME.csv)
+                 blank for devices whose first solve was before the workers recorded this (RUNTIME.csv);
+                 for HFSS and for jobs without a device list, how long the job has run
     Noise, Tets  latest computed noise (uPhi0/rtHz at 1 Hz), the pass it belongs to and that pass's mesh size
     d noise, d I  its change and that of the loop current from the pass before, in %; green when under the device's
                  convergence limit
@@ -44,8 +49,10 @@ from rich.table import Table
 from rich.text import Text
 
 from sim_queue import DEV, DRIVE, HOSTS, QUEUE, SERVERS, read_log
+from sim_hfss_status import current_rows, hfss_rows
 
-RECENT = timedelta(days=3)
+KEEP = timedelta(hours=24)  # finished and failed ones leave the tables after this
+RECENT = timedelta(days=3)  # held, stopped and waiting devices after this; with --all, also how far back jobs go
 FOREIGN_GB = 15  # a program not started by the runner gets a warning above this (its processes together)
 PROGRAMS = {"hf3d": "hfss", "hfsscomengine": "hfss"}
 # every process not started by the runner, by program: a process is the runner's if the runner is among its ancestors
@@ -110,24 +117,36 @@ def span(minutes):
 
 # ---------------------------------------------------------------- jobs
 
-def jobs(host):
-    """The host's running and pending jobs, and the ended ones of the last days, newest last."""
+def when(text):
+    return datetime.fromisoformat(text[:19]) if text else None
+
+
+def jobs(host, keep=KEEP):
+    """The host's running and pending jobs, then the ones that ended within KEEP and were not launched again since."""
     q = QUEUE if host == HOSTS[0] else QUEUE / host
     out = []
+    try:  # a job's status file was last written when it ended
+        ended = {f.name for f in os.scandir(q / "status") if time.time() - f.stat().st_mtime < keep.total_seconds()}
+    except OSError:
+        ended = set()
     for where in ("running", "pending", "done", "failed"):
         for f in sorted((q / where).glob("*.json")):
-            try:
-                made = datetime.strptime(f.stem[:15], "%Y%m%d_%H%M%S")
-            except ValueError:
-                made = datetime.now()
-            if where in ("done", "failed") and datetime.now() - made > RECENT:
+            if where in ("done", "failed") and f.name not in ended:
                 continue
             m = load(f)
             if m:
                 st = (load(q / "status" / f.name) or {}) if where != "pending" else {}
-                start = st.get("start")
-                out.append(dict(m, where=where, q=q, start=datetime.fromisoformat(start[:19]) if start else None))
-    return out
+                out.append(dict(m, where=where, q=q, start=when(st.get("start")), end=when(st.get("end"))))
+    return without_relaunched(out)
+
+
+def without_relaunched(js):
+    """The jobs without the ended ones that were submitted again later (same folder, command and arguments)."""
+    task = lambda j: (j["workdir"].lower(), j.get("bat"), j.get("input"), tuple(map(str, j.get("args") or [])))
+    newest = {}
+    for j in js:
+        newest[task(j)] = max(newest.get(task(j), ""), j["id"])
+    return [j for j in js if j["where"] in ("running", "pending") or j["id"] == newest[task(j)]]
 
 
 def device_list(job):
@@ -248,7 +267,7 @@ def device(e, job):
     return dict(name=e["name"], n=n, type=pass_type(sim, n, tab, e) if n is not None and n >= 0 else "", now=now,
                 since=since, total=total, k=k, noise=tab[k][0] if tab else None, change=change(tab, k) if tab else None,
                 tets=tab[k][2] if tab else None, limit=limit, rank=e.get("rank", 0),
-                old=since is not None and datetime.now() - since > RECENT)
+                old=since is not None and datetime.now() - since > (KEEP if now.startswith(("finished", "FAILED")) else RECENT))
 
 
 def shorten(names):
@@ -268,22 +287,24 @@ def shorten(names):
 # ---------------------------------------------------------------- tables
 
 def job_step(job):
-    """(step, start) of a job without a device list, from the last lines of its log."""
-    if job["where"] == "pending":
-        return "queued", None
+    """The step of a job without a device list, from the last lines of its log."""
     if job["where"] != "running":
-        return ("finished" if job["where"] == "done" else "FAILED"), None
+        return {"pending": "queued", "done": "finished"}.get(job["where"], "FAILED")
     try:
         lines = [x.strip() for x in read_log(job["q"] / "logs" / f"{job['id']}.stdout.txt").splitlines() if x.strip()]
     except OSError:
         lines = []
-    began = f" (job began {job['start']:%H:%M})" if job["start"] else ""
     for ln in reversed(lines[-40:]):
         if re.search(r"grid_res|obs_pad|evaluating field|surface built|loaded \+ tree", ln):
-            return "noise" + began, None
+            return "noise"
         if re.search(r"\btthc?\b|gmres|iteration", ln, re.I):
-            return "solving" + began, None
-    return "running" + began, None
+            return "solving"
+    return "running"
+
+
+def ran(row):
+    """How long a job has run, or ran; blank before it starts."""
+    return "" if row["start"] is None else span(((row["end"] or datetime.now()) - row["start"]).total_seconds() / 60)
 
 
 def styled(now):
@@ -294,8 +315,30 @@ def percent(v, limit):
     return Text(f"{v:+.2f}", style="green" if abs(v) < limit else "yellow")
 
 
+def hfss_table(rows):
+    t = Table(box=box.ROUNDED, title="HFSS", title_justify="left", header_style="bold")
+    for name, options in (("Design / stage", dict(overflow="fold", max_width=42)),
+                          ("Now", dict(no_wrap=True)), ("Total", dict(justify="right", no_wrap=True)),
+                          ("Pass", dict(justify="right")),
+                          ("Last Δ", dict(no_wrap=True, justify="right")),
+                          ("Project path", dict(overflow="fold", min_width=25))):
+        t.add_column(name, **options)
+    for row in rows:
+        delta = "—"
+        if row.get("delta") is not None:
+            delta = f"{row['delta']:.5g}" + ("% (f)" if row["metric"] == "f %" else " (S)")
+            if row.get("delta_pass") and row.get("delta_pass") != row.get("n"):
+                delta += f" p{row['delta_pass']}"
+        name = row["name"]
+        if row["stage"] and row["stage"] not in name:
+            name += "\n" + row["stage"]
+        t.add_row(Text(name), styled(row["now"]), ran(row), str(row.get("n", "")), Text(delta), Text(row["project"]))
+    t.caption = Text("Δf is percent frequency change; ΔS is dimensionless. Latest measured delta, not the target.", style="dim")
+    return t
+
+
 def host_table(host, main_entries, everything, pool):
-    js = jobs(host)
+    js = jobs(host, RECENT if everything else KEEP)
     t = Table(box=box.ROUNDED, title_justify="left", caption_justify="left", header_style="bold", expand=False, padding=(0, 1))
     for name, kw in (("Device", dict(overflow="fold")), ("Pass", dict(justify="right", no_wrap=True, min_width=4)), ("Type", dict(no_wrap=True, min_width=6)),
                      ("Now", dict(no_wrap=True)), ("Since", dict(justify="right", no_wrap=True)), ("Total", dict(justify="right", no_wrap=True)),
@@ -303,27 +346,35 @@ def host_table(host, main_entries, everything, pool):
                      ("Δ I %", dict(justify="right", no_wrap=True)), ("Tets", dict(justify="right", no_wrap=True))):
         t.add_column(name, **kw)
     # one section per device list (its newest job) and one per other job, in the order they run
-    lists, plain = {}, []
+    lists, plain, hfss = {}, [], []
     for j in js:
         d = device_list(j)
         if d is None and host == HOSTS[0] and "worker" in j.get("bat", ""):
             d = "main"
         if d is None:
-            plain += [j] if j["where"] in ("running", "pending") else []
+            try:
+                details = hfss_rows(j, local, load)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):  # odd metadata: a plain row instead
+                details = []
+            if details:
+                hfss.append((j["id"], details))
+            else:
+                plain.append(j)
         elif d not in lists or (j["where"] == "running", j["id"]) > (lists[d]["where"] == "running", lists[d]["id"]):
             lists[d] = j
     if host == HOSTS[0]:
         lists.setdefault("main", None)
+    hfss = [row for _, rows in sorted(hfss, key=lambda x: x[0]) for row in rows]
+    hfss = current_rows(hfss, RECENT if everything else KEEP, datetime.now())
     order = {"running": 0, "pending": 1}
     todo = [(order.get(j["where"], 2) if j else 3, j.get("rank", 0) if j else 0, d, j) for d, j in lists.items()]
-    todo += [(order[j["where"]], j.get("rank", 0), None, j) for j in plain]
+    todo += [(order.get(j["where"], 2), j.get("rank", 0), None, j) for j in plain]
     counts = {}
     for _, _, d, j in sorted(todo, key=lambda x: x[:2]):
         if d is None:
-            now, start = job_step(j)
+            now = job_step(j)
             name = j.get("note") if j.get("args") and j.get("note") else local(j["workdir"]).name
-            t.add_row(Text(name if len(name) <= 44 else name[:43] + "…"), "", "", styled(now), ago(start), "")
-            t.add_section()
+            t.add_row(Text(name if len(name) <= 44 else name[:43] + "…"), "", "", styled(now), "", ran(j))
             counts[now.split()[0]] = counts.get(now.split()[0], 0) + 1
             continue
         es = main_entries if d == "main" else [x for x in map(load, d.glob("*.json")) if x and "sim" in x]
@@ -336,16 +387,20 @@ def host_table(host, main_entries, everything, pool):
         short, left_out = shorten([r["name"] for r in rows])
         if left_out:
             t.caption = Text("\n".join(filter(None, [str(t.caption or ""), f"device names: {left_out}"])), style="dim")
+        t.add_section()
         for r, name in zip(rows, short):
             c = r["change"]
             t.add_row(Text(name), "" if r["n"] is None or r["n"] < 0 else str(r["n"]), r["type"], styled(r["now"]),
-                      ago(r["since"]), "" if r["total"] is None else span(r["total"]), "" if r["k"] is None else f"{r['noise']:.4f} p{r['k']}",
+                      "" if r["now"] == "finished" else ago(r["since"]), "" if r["total"] is None else span(r["total"]), "" if r["k"] is None else f"{r['noise']:.4f} p{r['k']}",
                       *(["", ""] if c is None else [percent(v, r["limit"]) for v in c]),
                       f"{r['tets'] / 1000:.0f}k" if r["tets"] else "")
             w = r["now"].split()[0].strip(",:")
             counts[w] = counts.get(w, 0) + 1
         t.add_section()
     run = [j for j in js if j["where"] == "running"]
+    for row in hfss:
+        word = row["now"].split()[0]
+        counts[word] = counts.get(word, 0) + 1
     title = Text(f"{host.upper()}  ", style="bold")
     title.append("idle" if not run else f"job running for {ago(run[0]['start'])}" if len(run) == 1
                  else f"{len(run)} jobs running", style="not bold " + ("bright_black" if not run else "green"))
@@ -353,6 +408,8 @@ def host_table(host, main_entries, everything, pool):
         title.append("   " + ", ".join(f"{v} {k}" for k, v in counts.items()), style="not bold dim")
     t.title = title
     t.columns = [c for c in t.columns if any(str(x) for x in c.cells)]  # columns with nothing in them yet
+    if hfss:
+        return Group(t if t.row_count else title, Text(""), hfss_table(hfss))
     return t if t.row_count else Group(title, Text("  nothing running or queued", style="dim"))
 
 

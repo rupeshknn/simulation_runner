@@ -152,6 +152,16 @@ def submit(a):
         job["input"] = a.input
     else:
         job.update(bat=a.bat, args=a.args or [])
+    if a.hfss_project:
+        project = a.hfss_project
+        if project.lower().startswith(DRIVE.lower()):
+            project = to_unc(project)
+        job["hfss"] = dict(project_file=project)
+        for key, value in (("design", a.hfss_design), ("setup", a.hfss_setup), ("design_results", a.hfss_results)):
+            if value:
+                job["hfss"][key] = value
+    elif any((a.hfss_design, a.hfss_setup, a.hfss_results)):
+        sys.exit("--hfss-design/--hfss-setup/--hfss-results require --hfss-project")
     tmp = queue() / "pending" / f"{jid}.tmp"
     tmp.write_text(json.dumps(job, indent=1))
     replace(tmp, queue() / "pending" / f"{jid}.json")
@@ -421,6 +431,10 @@ def main():
     s.add_argument("--parallel", action="store_true", help="start as soon as the runner sees it, beside other jobs")
     s.add_argument("--rank", type=float, help="queue position, any real number (default: last)")
     s.add_argument("--note")
+    s.add_argument("--hfss-project", help="optional AEDT project path for status details when a custom wrapper hides it")
+    s.add_argument("--hfss-design", help="HFSS design name (with --hfss-project)")
+    s.add_argument("--hfss-setup", help="HFSS setup name (with --hfss-project)")
+    s.add_argument("--hfss-results", help="native design results directory, if not next to the project")
     s.set_defaults(f=submit)
     s = sub.add_parser("rank")
     s.add_argument("id")

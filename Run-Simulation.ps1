@@ -20,7 +20,8 @@ always go between two others; no rank = last), ties by modification time, then n
 the runner sees them, beside whatever else runs. The runner checks pending\ every few seconds, so jobs submitted while it works
 are picked up without another start, and it exits when nothing is pending or running. One runner per queue (lock
 file; the task also has MultipleInstances IgnoreNew). Each job runs in its own visible console window titled
-"SIM JOB <id>"; it runs from jobs\<id>.cmd (cd /d to the workdir on the session's drive when it maps the share, so no
+"(<owner>) SIM JOB <id>" (owner: config.json). A job may set its own title; "(<owner>)" is put back in front of it
+within a second, so everyone at the PC sees whose job it is. The job runs from jobs\<id>.cmd (cd /d to the workdir on the session's drive when it maps the share, so no
 drive letter is mapped per job, 2026-11-12; otherwise pushd to the workdir, the job, popd: the temporary letter is
 released, 2026-11-02, but not when the job is killed). Submitters write pending\<id>.tmp and rename it to <id>.json, so a half-written manifest is never
 picked up. Stdin comes from an empty file, so a 'pause' in a bat cannot hang a job.
@@ -41,6 +42,9 @@ $NoInput = Join-Path $Here 'no_input.txt'
 $Cfg = Get-Content -Raw -LiteralPath (Join-Path $Here 'config.json') | ConvertFrom-Json
 if (-not $QueueRoot) { $QueueRoot = '{0}\{1}' -f $Cfg.share, $Cfg.queue }
 $ShareRe = '^(' + ((@($Cfg.share) + @($Cfg.share_aliases) | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')(?=\\|$)'
+
+$Owner = if ($Cfg.owner) { '({0}) ' -f $Cfg.owner } else { '' }  # in front of every window title
+try { $Host.UI.RawUI.WindowTitle = $Owner + 'SimulationRunner' } catch { }  # no console: nothing to name
 
 function Log([string]$m) {
     Add-Content -LiteralPath $RunnerLog -Value ('{0}  {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m)
@@ -152,7 +156,18 @@ function Start-SimJob([System.IO.FileInfo]$file, $job) {
         ) | Where-Object { $_ } | Set-Content -LiteralPath $cmdFile -Encoding ASCII
         $q = { param($s) "'" + ($s -replace "'", "''") + "'" }
         @"
-`$Host.UI.RawUI.WindowTitle = 'SIM JOB $id'
+`$owner = $(& $q $Owner)
+[Console]::Title = `$owner + 'SIM JOB $id'
+if (`$owner) {  # a job can change the title (cmd 'title'): keep the owner in front of whatever it sets
+    `$keeper = [powershell]::Create().AddScript({
+        param(`$owner)
+        while (`$true) {
+            try { `$t = [Console]::Title; if (-not `$t.Contains(`$owner.Trim())) { [Console]::Title = `$owner + `$t } } catch { }
+            Start-Sleep -Milliseconds 500
+        }
+    }).AddArgument(`$owner)
+    [void]`$keeper.BeginInvoke()
+}
 Set-Location -LiteralPath $(& $q $Here)
 `$env:SIM_EVENTS = $(& $q (Join-Path $QueueRoot 'events.log'))
 `$env:SIM_JOB_ID = $(& $q $id)

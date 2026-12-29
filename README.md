@@ -51,6 +51,7 @@ A job is a `.bat` file in a folder on the share, or a TetraHenry input (`tth -i 
    | `share` | the share as `\\server\share`, with the server name the sim PCs hold credentials for |
    | `share_aliases` | other names of the same share (the laptop may resolve the drive to another server name) |
    | `drive` | the drive letter the share is mapped to, e.g. `Z:` |
+   | `owner` | your name; every window the runner opens starts with it: `(<owner>) SIM JOB <id>` (optional) |
    | `queue` | the queue folder, relative to the share |
    | `hosts` | ssh aliases of the sim PCs; the first one uses the queue folder itself, the others a subfolder with their name |
    | `device_defaults` | optional, only for the `device` commands |
@@ -103,8 +104,8 @@ flagged.
    - **Parallel** jobs start as soon as they are seen, beside whatever is running.
 
    It exits when nothing is pending or running.
-3. Each job gets its own visible console window titled `SIM JOB <id>`, so anyone at the PC sees that a simulation is
-   running. Its stdin is an empty file, so a `pause` can't hang it. Args arrive quoted: read them as `%~1`, `%~2`. End a
+3. Each job gets its own visible console window titled `(<owner>) SIM JOB <id>`, so anyone at the PC sees that a
+   simulation is running and whose it is. If the job sets a title of its own, `(<owner>)` is put back in front of it. Its stdin is an empty file, so a `pause` can't hang it. Args arrive quoted: read them as `%~1`, `%~2`. End a
    bat with `exit /b`, not `exit`.
 4. Output goes to the console, to `logs\<id>.stdout.txt` on the share and to a local copy next to the runner. Lines the
    share refuses are kept and written when it is back.

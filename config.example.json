@@ -4,6 +4,7 @@
     "\\\\fileserver2.example.edu\\share"
   ],
   "drive": "Z:",
+  "owner": "Me",
   "queue": "group\\me\\sim_queue",
   "hosts": [
     "sim1",
